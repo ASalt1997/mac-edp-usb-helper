@@ -146,6 +146,46 @@ static void aes128_decrypt_block_with_rk(const uint8_t in[16], uint8_t out[16], 
     }
 }
 
+static void aes128_encrypt_block_with_rk(const uint8_t in[16], uint8_t out[16], const uint8_t rk[176]) {
+    uint8_t s[16];
+    for (int i = 0; i < 16; i++) s[i] = in[i] ^ rk[i];
+
+    for (int round = 1; round <= 10; round++) {
+        uint8_t t[16];
+        t[0] = AES_SBOX[s[0]];   t[4] = AES_SBOX[s[4]];   t[8]  = AES_SBOX[s[8]];   t[12] = AES_SBOX[s[12]];
+        t[1] = AES_SBOX[s[5]];   t[5] = AES_SBOX[s[9]];   t[9]  = AES_SBOX[s[13]];  t[13] = AES_SBOX[s[1]];
+        t[2] = AES_SBOX[s[10]];  t[6] = AES_SBOX[s[14]];  t[10] = AES_SBOX[s[2]];   t[14] = AES_SBOX[s[6]];
+        t[3] = AES_SBOX[s[15]];  t[7] = AES_SBOX[s[3]];   t[11] = AES_SBOX[s[7]];   t[15] = AES_SBOX[s[11]];
+
+        if (round < 10) {
+            for (int c = 0; c < 4; c++) {
+                uint8_t a0 = t[4 * c], a1 = t[4 * c + 1], a2 = t[4 * c + 2], a3 = t[4 * c + 3];
+                s[4 * c + 0] = gf_mul(a0, 2, 0x11b) ^ gf_mul(a1, 3, 0x11b) ^ a2 ^ a3 ^ rk[round * 16 + 4 * c + 0];
+                s[4 * c + 1] = a0 ^ gf_mul(a1, 2, 0x11b) ^ gf_mul(a2, 3, 0x11b) ^ a3 ^ rk[round * 16 + 4 * c + 1];
+                s[4 * c + 2] = a0 ^ a1 ^ gf_mul(a2, 2, 0x11b) ^ gf_mul(a3, 3, 0x11b) ^ rk[round * 16 + 4 * c + 2];
+                s[4 * c + 3] = gf_mul(a0, 3, 0x11b) ^ a1 ^ a2 ^ gf_mul(a3, 2, 0x11b) ^ rk[round * 16 + 4 * c + 3];
+            }
+        } else {
+            for (int i = 0; i < 16; i++) out[i] = t[i] ^ rk[160 + i];
+        }
+    }
+}
+
+void edp_aes128_ecb(uint8_t *buf, size_t len, const uint8_t key[16], int encrypt) {
+    init_tables();
+    uint8_t rk[176];
+    aes128_expand_key(key, rk);
+    for (size_t off = 0; off + 16 <= len; off += 16) {
+        uint8_t tmp[16];
+        if (encrypt) {
+            aes128_encrypt_block_with_rk(buf + off, tmp, rk);
+        } else {
+            aes128_decrypt_block_with_rk(buf + off, tmp, rk);
+        }
+        memcpy(buf + off, tmp, 16);
+    }
+}
+
 void edp_header_decrypt(const uint8_t *in, uint8_t *out, size_t len, const uint8_t mk[4], uint64_t base_offset) {
     init_tables();
     static const uint8_t base_key[16] = "EDPSECDISK200709";

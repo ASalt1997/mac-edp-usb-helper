@@ -18,10 +18,10 @@ from pathlib import Path
 
 from disk_safety import find_verified_usb_disk, list_external_usb_disks
 from edp_format import (
-    classify_filesystem,
+    decrypt_volume_data,
+    detect_exchange_layout,
     has_edp_legacy_signature,
     parse_metadata,
-    sm4_decrypt,
     validate_bounds,
     verify_and_unwrap_key,
 )
@@ -53,7 +53,7 @@ def _peer_uid(conn: socket.socket) -> int:
 class ActiveExchange:
     """In-memory unlocked USB session serving decrypted SM4 blocks over 127.0.0.1 HTTP."""
 
-    def __init__(self, item: dict, meta: dict, key: bytes, filesystem: str, readonly: bool):
+    def __init__(self, item: dict, meta: dict, key: bytes, filesystem: str, readonly: bool, crypto_mode: str = "sm4_ecb"):
         self.item = item
         self.meta = meta
         self.key = key
@@ -62,6 +62,7 @@ class ActiveExchange:
         self.total = item["total"]
         self.filesystem = filesystem
         self.readonly = readonly
+        self.crypto_mode = crypto_mode
         self.identity = meta["identity"]
         self.lock = threading.RLock()
         self.fd = os.open("/dev/r" + item["disk"], os.O_RDONLY)
@@ -102,7 +103,7 @@ class ActiveExchange:
         aligned_end = ((offset + length + 511) // 512) * 512
         aligned_end = min(aligned_end, self.size)
         ct = self.raw_read(self.start + aligned_start, aligned_end - aligned_start)
-        pt = sm4_decrypt(ct, self.key)
+        pt = decrypt_volume_data(ct, self.key, self.crypto_mode)
         rel = offset - aligned_start
         return pt[rel : rel + length]
 
@@ -317,17 +318,31 @@ class DaemonState:
         key = verify_and_unwrap_key(target_meta, password)
         del password
 
-        # Probe boot sector and recover any interrupted transaction first
+        # Probe boot sector (auto-detecting SM4/plain/AES and inner MBR/GPT partitions)
         temp_ex = ActiveExchange(target_item, target_meta, key, "unknown", readonly)
         try:
+            detected = detect_exchange_layout(
+                temp_ex.raw_read,
+                target_meta["start"],
+                target_meta["size"],
+                key,
+                target_meta["record"],
+            )
+            fs_type = detected["filesystem"]
+            if fs_type == "unknown":
+                diag = detected.get("diagnostics", {})
+                diag_text = json.dumps(diag, ensure_ascii=False)
+                raise ValueError(
+                    f"DIAG:{diag_text}\n"
+                    f"无法识别该 U 盘交换区的文件系统或加密模式（密码已验证通过，但引导扇区格式特殊）。"
+                    f"请点击下方「复制诊断信息」发送给开发者以便适配（不含任何密码或文件内容）。"
+                )
+            temp_ex.crypto_mode = detected["mode"]
+            temp_ex.start = detected["start"]
+            temp_ex.size = detected["size"]
             recovered = False
             if not readonly:
                 recovered = recover_if_needed(temp_ex, JOURNAL_DIR)
-            boot = sm4_decrypt(temp_ex.raw_read(temp_ex.start, 512), key)
-            fs_type = classify_filesystem(boot, temp_ex.size)
-            if fs_type == "unknown":
-                oem = boot[3:11].decode("ascii", errors="replace")
-                raise ValueError(f"无法识别交换区文件系统（引导标识：{oem!r}）")
             if fs_type == "FAT16" and not readonly:
                 readonly = True
             temp_ex.filesystem = fs_type

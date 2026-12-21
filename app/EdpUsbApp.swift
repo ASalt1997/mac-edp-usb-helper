@@ -184,6 +184,7 @@ final class AppViewModel: ObservableObject {
     @Published var infoMessage: String?
     @Published var offerReadOnlyFallback: Bool = false
     @Published var offerFuseSettings: Bool = false
+    @Published var diagnosticPayload: String?
     @Published var showDiscardConfirm: Bool = false
 
     private var timer: Timer?
@@ -214,6 +215,7 @@ final class AppViewModel: ObservableObject {
         errorMessage = nil
         offerReadOnlyFallback = false
         offerFuseSettings = false
+        diagnosticPayload = nil
         Task {
             await refreshSilent()
         }
@@ -258,6 +260,7 @@ final class AppViewModel: ObservableObject {
         infoMessage = nil
         offerReadOnlyFallback = false
         offerFuseSettings = false
+        diagnosticPayload = nil
 
         Task {
             let res = await BackendClient.action([
@@ -288,6 +291,15 @@ final class AppViewModel: ObservableObject {
                     errorMessage = String(rawErr.dropFirst("NTFS_FUSE_NEEDED:".count))
                     offerReadOnlyFallback = true
                     offerFuseSettings = true
+                } else if rawErr.hasPrefix("DIAG:") {
+                    let body = String(rawErr.dropFirst("DIAG:".count))
+                    if let nl = body.firstIndex(of: "\n") {
+                        diagnosticPayload = String(body[..<nl])
+                        errorMessage = String(body[body.index(after: nl)...])
+                    } else {
+                        diagnosticPayload = body
+                        errorMessage = "无法识别交换区文件系统，请复制诊断信息发给开发者。"
+                    }
                 } else {
                     errorMessage = rawErr
                 }
@@ -606,7 +618,7 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            if vm.offerReadOnlyFallback || vm.offerFuseSettings {
+            if vm.offerReadOnlyFallback || vm.offerFuseSettings || vm.diagnosticPayload != nil {
                 HStack(spacing: 10) {
                     if vm.offerReadOnlyFallback {
                         Button("改用只读模式立即打开") {
@@ -620,6 +632,14 @@ struct ContentView: View {
                             vm.openLoginItemsSettings()
                         }
                         .buttonStyle(.bordered)
+                    }
+                    if let diag = vm.diagnosticPayload {
+                        Button("复制诊断信息") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(diag, forType: .string)
+                            vm.infoMessage = "已复制安全诊断信息到剪贴板（不包含密码或任何文件内容），可直接粘贴发送。"
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
                 }
             }

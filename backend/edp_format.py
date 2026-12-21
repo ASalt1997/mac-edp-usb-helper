@@ -11,6 +11,9 @@ _LIB = ctypes.CDLL(str(LIB_PATH))
 _LIB.edp_sm4_ecb.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int]
 _LIB.edp_sm4_ecb.restype = None
 
+_LIB.edp_aes128_ecb.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int]
+_LIB.edp_aes128_ecb.restype = None
+
 _LIB.edp_header_decrypt.argtypes = [
     ctypes.c_void_p,
     ctypes.c_void_p,
@@ -45,6 +48,161 @@ def sm4_encrypt(data: bytes, key: bytes) -> bytes:
     buf = ctypes.create_string_buffer(data, len(data))
     _LIB.edp_sm4_ecb(buf, len(data), key, 1)
     return buf.raw
+
+
+def aes128_decrypt(data: bytes, key: bytes) -> bytes:
+    if len(data) % 16 != 0 or len(key) != 16:
+        raise ValueError("AES 解密数据长度异常")
+    buf = ctypes.create_string_buffer(data, len(data))
+    _LIB.edp_aes128_ecb(buf, len(data), key, 0)
+    return buf.raw
+
+
+def aes128_encrypt(data: bytes, key: bytes) -> bytes:
+    if len(data) % 16 != 0 or len(key) != 16:
+        raise ValueError("AES 加密数据长度异常")
+    buf = ctypes.create_string_buffer(data, len(data))
+    _LIB.edp_aes128_ecb(buf, len(data), key, 1)
+    return buf.raw
+
+
+def decrypt_volume_data(data: bytes, key: bytes, mode: str) -> bytes:
+    if mode == "sm4_ecb":
+        return sm4_decrypt(data, key)
+    if mode == "aes128_ecb":
+        return aes128_decrypt(data, key)
+    if mode == "plain":
+        return data
+    raise ValueError(f"不支持的解密模式：{mode}")
+
+
+def encrypt_volume_data(data: bytes, key: bytes, mode: str) -> bytes:
+    if mode == "sm4_ecb":
+        return sm4_encrypt(data, key)
+    if mode == "aes128_ecb":
+        return aes128_encrypt(data, key)
+    if mode == "plain":
+        return data
+    raise ValueError(f"不支持的加密模式：{mode}")
+
+
+def parse_mbr_partitions(sector0: bytes, total_size: int):
+    """Return list of (byte_offset, byte_size, part_type) if sector0 is a valid MBR."""
+    if len(sector0) != 512 or sector0[510:512] != b"\x55\xaa":
+        return []
+    parts = []
+    for i in range(4):
+        ent = sector0[446 + i * 16 : 446 + (i + 1) * 16]
+        boot_ind = ent[0]
+        ptype = ent[4]
+        lba_start, lba_count = struct.unpack_from("<II", ent, 8)
+        if boot_ind not in (0x00, 0x80) or ptype == 0 or lba_start == 0 or lba_count == 0:
+            continue
+        off = lba_start * 512
+        sz = lba_count * 512
+        if off + sz <= total_size and sz >= 1024 * 1024:
+            parts.append((off, sz, ptype))
+    return parts
+
+
+def parse_gpt_partitions(sec1: bytes, read_decrypted, total_size: int):
+    """Return list of (byte_offset, byte_size) for non-empty GPT partitions."""
+    if len(sec1) != 512 or sec1[0:8] != b"EFI PART":
+        return []
+    entries_lba = struct.unpack_from("<Q", sec1, 72)[0]
+    num_entries, entry_size = struct.unpack_from("<II", sec1, 80)
+    if entry_size < 128 or entry_size > 512 or num_entries == 0 or num_entries > 256:
+        return []
+    table_off = entries_lba * 512
+    table_len = ((min(num_entries, 16) * entry_size + 511) // 512) * 512
+    if table_off + table_len > total_size:
+        return []
+    table = read_decrypted(table_off, table_len)
+    parts = []
+    for i in range(min(num_entries, 16)):
+        ent = table[i * entry_size : (i + 1) * entry_size]
+        if not any(ent[0:16]):
+            continue
+        first_lba, last_lba = struct.unpack_from("<QQ", ent, 32)
+        if first_lba > 0 and last_lba >= first_lba:
+            off = first_lba * 512
+            sz = (last_lba - first_lba + 1) * 512
+            if off + sz <= total_size and sz >= 1024 * 1024:
+                parts.append((off, sz))
+    return parts
+
+
+def detect_exchange_layout(raw_reader, base_start: int, base_size: int, key: bytes, record: bytes):
+    """Auto-detect cipher mode (sm4_ecb / plain / aes128_ecb), optional inner MBR/GPT offset, and filesystem."""
+    raw0 = raw_reader(base_start, 512)
+    raw1 = raw_reader(base_start + 512, 512) if base_size >= 1024 else b""
+
+    for mode in ("sm4_ecb", "plain", "aes128_ecb"):
+        b0 = decrypt_volume_data(raw0, key, mode)
+        fs = classify_filesystem(b0, base_size)
+        if fs != "unknown":
+            return {"mode": mode, "filesystem": fs, "start": base_start, "size": base_size, "partitioned": False}
+
+        # Check inner GPT at sector 1
+        if len(raw1) == 512:
+            b1 = decrypt_volume_data(raw1, key, mode)
+            if b1[:8] == b"EFI PART":
+                parts = parse_gpt_partitions(
+                    b1,
+                    lambda off, n, m=mode: decrypt_volume_data(raw_reader(base_start + off, n), key, m),
+                    base_size,
+                )
+                for p_off, p_sz in parts:
+                    pb = decrypt_volume_data(raw_reader(base_start + p_off, 512), key, mode)
+                    pfs = classify_filesystem(pb, p_sz)
+                    if pfs != "unknown":
+                        return {
+                            "mode": mode,
+                            "filesystem": pfs,
+                            "start": base_start + p_off,
+                            "size": p_sz,
+                            "partitioned": True,
+                        }
+
+        # Check inner MBR partition table at sector 0
+        for p_off, p_sz, _ in parse_mbr_partitions(b0, base_size):
+            pb = decrypt_volume_data(raw_reader(base_start + p_off, 512), key, mode)
+            pfs = classify_filesystem(pb, p_sz)
+            if pfs != "unknown":
+                return {
+                    "mode": mode,
+                    "filesystem": pfs,
+                    "start": base_start + p_off,
+                    "size": p_sz,
+                    "partitioned": True,
+                }
+
+    # Not matched: produce safe, zero-secret diagnostics so we can identify exotic formats accurately
+    sm4_0 = sm4_decrypt(raw0, key)
+    aes_0 = aes128_decrypt(raw0, key)
+    sm4_1 = sm4_decrypt(raw1, key) if len(raw1) == 512 else b""
+    sm4_12 = sm4_decrypt(raw_reader(base_start + 12 * 512, 512), key) if base_size >= 13 * 512 else b""
+
+    def _safe_ascii(b: bytes) -> str:
+        return "".join(chr(c) if 32 <= c < 127 else f"\\x{c:02x}" for c in b)
+
+    diag = {
+        "raw_zero": not any(raw0),
+        "raw_55aa": raw0[510:512] == b"\x55\xaa",
+        "raw_oem": _safe_ascii(raw0[3:11]),
+        "raw_mbr": [raw0[446 + i * 16 + 4] for i in range(4)],
+        "sm4_zero": not any(sm4_0),
+        "sm4_55aa": sm4_0[510:512] == b"\x55\xaa",
+        "sm4_oem": _safe_ascii(sm4_0[3:11]),
+        "sm4_mbr": [sm4_0[446 + i * 16 + 4] for i in range(4)],
+        "sm4_sec1": _safe_ascii(sm4_1[:8]),
+        "sm4_sec12": _safe_ascii(sm4_12[3:11]),
+        "aes_55aa": aes_0[510:512] == b"\x55\xaa",
+        "aes_oem": _safe_ascii(aes_0[3:11]),
+        "rec_hdr": record[4:24].hex(),
+        "rec_tail": record[72:96].hex(),
+    }
+    return {"mode": None, "filesystem": "unknown", "diagnostics": diag}
 
 
 def has_edp_legacy_signature(head: bytes) -> bool:

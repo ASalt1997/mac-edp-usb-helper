@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from disk_safety import assert_safe_usb_target, find_verified_usb_disk
-from edp_format import sm4_decrypt, sm4_encrypt
+from edp_format import decrypt_volume_data, encrypt_volume_data
 from fs_layout import scan_exfat, scan_fat32, scan_ntfs, validate_exfat, validate_fat32
 
 
@@ -131,7 +131,7 @@ def recover_if_needed(exchange, journal_dir: Path) -> bool:
     return True
 
 
-def _prepare_journal(tmp_path: Path, expected: dict, ranges, reader, orig_ct_reader, key: bytes) -> int:
+def _prepare_journal(tmp_path: Path, expected: dict, ranges, reader, orig_ct_reader, key: bytes, crypto_mode: str) -> int:
     changed_bytes = 0
     with open(tmp_path, "wb") as f:
         os.chmod(tmp_path, 0o600)
@@ -143,7 +143,7 @@ def _prepare_journal(tmp_path: Path, expected: dict, ranges, reader, orig_ct_rea
                 old_ct = orig_ct_reader(off, chunk_len)
                 if len(new_plain) != chunk_len or len(old_ct) != chunk_len:
                     raise OSError("校验差异时读取数据不完整")
-                old_plain = sm4_decrypt(old_ct, key)
+                old_plain = decrypt_volume_data(old_ct, key, crypto_mode)
                 run_start = None
                 for pos in range(0, chunk_len, 512):
                     differs = old_plain[pos : pos + 512] != new_plain[pos : pos + 512]
@@ -153,7 +153,7 @@ def _prepare_journal(tmp_path: Path, expected: dict, ranges, reader, orig_ct_rea
                         end = pos if not differs else pos + 512
                         f.write(struct.pack("<QI", off + run_start, end - run_start))
                         f.write(old_ct[run_start:end])
-                        f.write(sm4_encrypt(new_plain[run_start:end], key))
+                        f.write(encrypt_volume_data(new_plain[run_start:end], key, crypto_mode))
                         changed_bytes += end - run_start
                         run_start = None
         f.flush()
@@ -223,7 +223,7 @@ def commit_session(
 
     # 2. Validate filesystem integrity on the local shadow block device
     raw_dev = dev_entry.replace("/dev/disk", "/dev/rdisk", 1)
-    orig_boot = sm4_decrypt(exchange.raw_read(exchange.start, 512), exchange.key)
+    orig_boot = decrypt_volume_data(exchange.raw_read(exchange.start, 512), exchange.key, exchange.crypto_mode)
 
     if fs_type == "exFAT":
         validate_exfat(raw_dev)
@@ -262,6 +262,7 @@ def commit_session(
             reader,
             lambda off, n: exchange.raw_read(exchange.start + off, n),
             exchange.key,
+            exchange.crypto_mode,
         )
     finally:
         os.close(src_fd)
