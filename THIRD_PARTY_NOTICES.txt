@@ -1,0 +1,13 @@
+Third-Party Software Notices
+============================
+
+The prebuilt macOS DMG release of 打标U盘助手 bundles compiled binaries of
+NTFS-3G / ntfsprogs (ntfs-3g, ntfsresize, ntfscat, ntfsfix) version 2022.10.3:
+
+  - Project: Tuxera NTFS-3G (https://github.com/tuxera/ntfs-3g)
+  - Source tarball: https://tuxera.com/opensource/ntfs-3g_ntfsprogs-2022.10.3.tgz
+  - License: GNU General Public License version 2 (GPLv2) or later
+  - Build script: scripts/build_ntfs3g.sh
+
+At runtime, NTFS read-write mounting dynamically links against macFUSE
+(https://macfuse.github.io) if installed by the user on macOS.

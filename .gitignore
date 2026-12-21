@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.pyc
+build/
+dist/
+vendor/
+native/*.dylib
+*.shadow
+*.journal
+*.tx.json
+*.log
