@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
 APP="$DIST/打标U盘助手.app"
-VERSION="1.0.1"
+VERSION="1.0.2"
 DMG="$DIST/EdpUsbAssistant-v${VERSION}-arm64.dmg"
 
 echo "1. Compiling native libedpcrypto.dylib..."

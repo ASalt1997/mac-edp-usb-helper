@@ -1,0 +1,209 @@
+--- a/libntfs-3g/unix_io.c
++++ b/libntfs-3g/unix_io.c
+@@ -50,6 +50,8 @@
+ #ifdef HAVE_SYS_IOCTL_H
+ #include <sys/ioctl.h>
+ #endif
++#include <stdint.h>
++#include <pthread.h>
+ #ifdef HAVE_LINUX_FD_H
+ #include <linux/fd.h>
+ #endif
+@@ -64,8 +66,49 @@
+ #include "logging.h"
+ #include "misc.h"
+ 
+-#define DEV_FD(dev)	(*(int *)dev->d_private)
++struct edp_unix_io_priv {
++	int fd;
++	int log_fd;
++	int log_err;
++	pthread_mutex_t log_mu;
++};
+ 
++#define DEV_PRIV(dev)	((struct edp_unix_io_priv *)dev->d_private)
++#define DEV_FD(dev)	(DEV_PRIV(dev)->fd)
++
++#define EDP_WLOG_SENTINEL	UINT64_MAX
++#define EDP_WLOG_OPEN		0ULL
++#define EDP_WLOG_CLOSE		1ULL
++
++static void edp_wlog_record(struct edp_unix_io_priv *priv, uint64_t off, uint64_t len)
++{
++	uint64_t rec[2];
++	const unsigned char *p;
++	size_t rem;
++
++	if (!priv || priv->log_fd < 0 || priv->log_err)
++		return;
++	rec[0] = off;
++	rec[1] = len;
++	pthread_mutex_lock(&priv->log_mu);
++	if (!priv->log_err && priv->log_fd >= 0) {
++		p = (const unsigned char *)rec;
++		rem = sizeof(rec);
++		while (rem > 0) {
++			ssize_t n = write(priv->log_fd, p, rem);
++			if (n <= 0) {
++				if (n < 0 && errno == EINTR)
++					continue;
++				priv->log_err = 1;
++				break;
++			}
++			p += (size_t)n;
++			rem -= (size_t)n;
++		}
++	}
++	pthread_mutex_unlock(&priv->log_mu);
++}
++
+ /* Define to nothing if not present on this system. */
+ #ifndef O_EXCL
+ #	define O_EXCL 0
+@@ -131,17 +174,21 @@
+ 	if (S_ISBLK(sbuf.st_mode))
+ 		NDevSetBlock(dev);
+ 	
+-	dev->d_private = ntfs_malloc(sizeof(int));
++	dev->d_private = ntfs_malloc(sizeof(struct edp_unix_io_priv));
+ 	if (!dev->d_private)
+ 		return -1;
++	DEV_PRIV(dev)->fd = -1;
++	DEV_PRIV(dev)->log_fd = -1;
++	DEV_PRIV(dev)->log_err = 0;
++	pthread_mutex_init(&DEV_PRIV(dev)->log_mu, NULL);
+ 	/*
+ 	 * Open file for exclusive access if mounting r/w.
+ 	 * Fuseblk takes care about block devices.
+ 	 */ 
+ 	if (!NDevBlock(dev) && (flags & O_RDWR) == O_RDWR)
+ 		flags |= O_EXCL;
+-	*(int*)dev->d_private = open(dev->d_name, flags);
+-	if (*(int*)dev->d_private == -1) {
++	DEV_FD(dev) = open(dev->d_name, flags);
++	if (DEV_FD(dev) == -1) {
+ 		err = errno;
+ 			/* if permission error and rw, retry read-only */
+ 		if ((err == EACCES) && ((flags & O_RDWR) == O_RDWR))
+@@ -183,9 +230,21 @@
+ 		goto err_out;
+ 	}
+ 	
++	if (!NDevReadOnly(dev)) {
++		const char *wlog = getenv("EDP_NTFS_WRITE_LOG");
++		if (wlog && wlog[0]) {
++			DEV_PRIV(dev)->log_fd = open(wlog, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
++			if (DEV_PRIV(dev)->log_fd >= 0)
++				edp_wlog_record(DEV_PRIV(dev), EDP_WLOG_SENTINEL, EDP_WLOG_OPEN);
++		}
++	}
++
+ 	NDevSetOpen(dev);
+ 	return 0;
+ err_out:
++	if (DEV_PRIV(dev)->log_fd >= 0)
++		close(DEV_PRIV(dev)->log_fd);
++	pthread_mutex_destroy(&DEV_PRIV(dev)->log_mu);
+ 	free(dev->d_private);
+ 	dev->d_private = NULL;
+ 	errno = err;
+@@ -225,6 +284,15 @@
+ 		ntfs_log_perror("Failed to close device %s", dev->d_name);
+ 		return -1;
+ 	}
++	if (DEV_PRIV(dev)->log_fd >= 0) {
++		if (!DEV_PRIV(dev)->log_err) {
++			edp_wlog_record(DEV_PRIV(dev), EDP_WLOG_SENTINEL, EDP_WLOG_CLOSE);
++			fsync(DEV_PRIV(dev)->log_fd);
++		}
++		close(DEV_PRIV(dev)->log_fd);
++		DEV_PRIV(dev)->log_fd = -1;
++	}
++	pthread_mutex_destroy(&DEV_PRIV(dev)->log_mu);
+ 	NDevClearOpen(dev);
+ 	free(dev->d_private);
+ 	dev->d_private = NULL;
+@@ -276,12 +344,24 @@
+ static s64 ntfs_device_unix_io_write(struct ntfs_device *dev, const void *buf,
+ 		s64 count)
+ {
++	off_t cur = -1;
++	s64 res;
++
+ 	if (NDevReadOnly(dev)) {
+ 		errno = EROFS;
+ 		return -1;
+ 	}
++	if (DEV_PRIV(dev)->log_fd >= 0)
++		cur = lseek(DEV_FD(dev), 0, SEEK_CUR);
+ 	NDevSetDirty(dev);
+-	return write(DEV_FD(dev), buf, count);
++	res = write(DEV_FD(dev), buf, count);
++	if (DEV_PRIV(dev)->log_fd >= 0 && count > 0 && res != 0) {
++		if (cur >= 0)
++			edp_wlog_record(DEV_PRIV(dev), (uint64_t)cur, (uint64_t)(res > 0 ? res : count));
++		else
++			DEV_PRIV(dev)->log_err = 1;
++	}
++	return res;
+ }
+ 
+ /**
+@@ -315,12 +395,21 @@
+ static s64 ntfs_device_unix_io_pwrite(struct ntfs_device *dev, const void *buf,
+ 		s64 count, s64 offset)
+ {
++	s64 res;
++
+ 	if (NDevReadOnly(dev)) {
+ 		errno = EROFS;
+ 		return -1;
+ 	}
+ 	NDevSetDirty(dev);
+-	return pwrite(DEV_FD(dev), buf, count, offset);
++	res = pwrite(DEV_FD(dev), buf, count, offset);
++	if (DEV_PRIV(dev)->log_fd >= 0 && count > 0 && res != 0) {
++		if (offset >= 0)
++			edp_wlog_record(DEV_PRIV(dev), (uint64_t)offset, (uint64_t)(res > 0 ? res : count));
++		else
++			DEV_PRIV(dev)->log_err = 1;
++	}
++	return res;
+ }
+ 
+ /**
+@@ -339,8 +428,11 @@
+ 		res = ntfs_fsync(DEV_FD(dev));
+ 		if (res)
+ 			ntfs_log_perror("Failed to sync device %s", dev->d_name);
+-		else
++		else {
++			if (DEV_PRIV(dev)->log_fd >= 0)
++				fsync(DEV_PRIV(dev)->log_fd);
+ 			NDevClearDirty(dev);
++		}
+ 	}
+ 	return res;
+ }
+--- a/src/ntfs-3g.c
++++ b/src/ntfs-3g.c
+@@ -4439,7 +4439,7 @@
+ 		goto err_out;
+ 	}
+ 
+-#if !(defined(__sun) && defined (__SVR4))
++#if !(defined(__sun) && defined (__SVR4)) && !defined(__APPLE__)
+ 	/* Always use fuseblk for block devices unless it's surely missing. */
+ 	if (S_ISBLK(sbuf.st_mode) && (fstype != FSTYPE_FUSE))
+ 		ctx->blkdev = TRUE;
+--- a/src/lowntfs-3g.c
++++ b/src/lowntfs-3g.c
+@@ -4711,7 +4711,7 @@
+ 		goto err_out;
+ 	}
+ 
+-#if !(defined(__sun) && defined (__SVR4))
++#if !(defined(__sun) && defined (__SVR4)) && !defined(__APPLE__)
+ 	/* Always use fuseblk for block devices unless it's surely missing. */
+ 	if (S_ISBLK(sbuf.st_mode) && (fstype != FSTYPE_FUSE))
+ 		ctx->blkdev = TRUE;

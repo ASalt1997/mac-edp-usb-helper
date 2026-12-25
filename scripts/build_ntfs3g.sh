@@ -12,6 +12,7 @@ fi
 rm -rf ntfs-3g_ntfsprogs-2022.10.3
 tar xzf ntfs-3g.tgz
 cd ntfs-3g_ntfsprogs-2022.10.3
+patch -p1 < "$ROOT/scripts/ntfs3g_write_log.patch"
 
 ./configure \
   --disable-shared --enable-static \

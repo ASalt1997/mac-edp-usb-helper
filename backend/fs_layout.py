@@ -1,8 +1,13 @@
 """Filesystem consistency verification and allocated-range scanners for exFAT, NTFS, and FAT32."""
+import os
 import struct
 import subprocess
 from pathlib import Path
 from edp_format import classify_filesystem
+
+WLOG_SENTINEL = (1 << 64) - 1
+WLOG_OPEN = 0
+WLOG_CLOSE = 1
 
 
 def _block_dev(dev: str) -> str:
@@ -132,18 +137,63 @@ def scan_exfat(reader, size: int, original_boot: bytes):
 
 # -------------------- NTFS --------------------
 
-def _run_ntfs_tool(ntfs_bin_dir: Path, name: str, *args) -> bytes:
+def parse_write_log(wlog_path: Path, size: int):
+    """Parse an exact binary write-range log emitted by libntfs-3g unix_io.
+
+    Returns merged 512-byte-aligned ranges if the log is complete and cleanly
+    closed (all open handles balanced with close sentinels), or None if absent,
+    incomplete, or invalid (signaling fallback to full scan or abort).
+    """
+    if not wlog_path or not wlog_path.exists() or wlog_path.is_symlink():
+        return None
+    try:
+        data = wlog_path.read_bytes()
+    except OSError:
+        return None
+    if not data or len(data) % 16 != 0:
+        return None
+
+    depth = 0
+    pairs = 0
+    ranges = [(0, 512)]
+    for pos in range(0, len(data), 16):
+        off, length = struct.unpack_from("<QQ", data, pos)
+        if off == WLOG_SENTINEL:
+            if length == WLOG_OPEN:
+                depth += 1
+                pairs += 1
+            elif length == WLOG_CLOSE:
+                if depth <= 0:
+                    return None
+                depth -= 1
+            else:
+                return None
+        else:
+            if depth <= 0 or length == 0 or off >= size:
+                return None
+            aligned_start = (off // 512) * 512
+            aligned_end = min(size, ((off + length + 511) // 512) * 512)
+            if aligned_end <= aligned_start:
+                return None
+            ranges.append((aligned_start, aligned_end - aligned_start))
+
+    if depth != 0 or pairs == 0:
+        return None
+    return _merge_ranges(ranges, size)
+
+
+def _run_ntfs_tool(ntfs_bin_dir: Path, name: str, *args, env=None) -> bytes:
     tool_path = ntfs_bin_dir / name
     if not tool_path.is_file():
         raise ValueError(f"缺少 NTFS 工具组件：{name}")
     cmd = [str(tool_path)] + [_block_dev(str(a)) if str(a).startswith("/dev/rdisk") else str(a) for a in args]
-    res = subprocess.run(cmd, capture_output=True, timeout=300)
+    res = subprocess.run(cmd, capture_output=True, timeout=300, env=env)
     if res.returncode != 0:
         detail = (res.stdout + res.stderr).decode(errors="replace").strip()
         if "Volume is scheduled for check" in detail or "dirty" in detail.lower():
             raise ValueError(
                 "NTFS_DIRTY:该 U 盘的 NTFS 交换区带有“需要磁盘检查”标记（上次在 Windows 下可能未正常弹出）。"
-                "建议先用「只读模式」打开拷贝重要文件，或在 Windows 下运行 chkdsk 修复后再写入。"
+                "可点击下方「检测并修复 NTFS」安全检测并清除标记，或先用「只读模式」打开拷贝重要文件。"
             )
         raise ValueError(f"NTFS 校验未通过（退出码 {res.returncode}）：{detail[-1000:]}")
     return res.stdout
@@ -153,7 +203,22 @@ def validate_ntfs(device: str, ntfs_bin_dir: Path):
     _run_ntfs_tool(ntfs_bin_dir, "ntfsresize", "--info", "--no-action", _block_dev(device))
 
 
-def scan_ntfs(reader, size: int, device: str, original_boot: bytes, ntfs_bin_dir: Path):
+def run_ntfsfix_repair(device: str, ntfs_bin_dir: Path, write_log: Path) -> str:
+    """Run ntfsfix -d on a shadow block device while recording every written byte range."""
+    tool_path = ntfs_bin_dir / "ntfsfix"
+    if not tool_path.is_file():
+        raise ValueError("缺少 NTFS 修复工具组件：ntfsfix")
+    env = dict(os.environ)
+    env["EDP_NTFS_WRITE_LOG"] = str(write_log)
+    cmd = [str(tool_path), "-d", _block_dev(device)]
+    res = subprocess.run(cmd, capture_output=True, timeout=300, env=env)
+    detail = (res.stdout + res.stderr).decode(errors="replace").strip()
+    if res.returncode != 0:
+        raise ValueError(f"NTFS 预修复未能完成（未改写 U 盘，退出码 {res.returncode}）：{detail[-1000:]}")
+    return detail
+
+
+def scan_ntfs(reader, size: int, device: str, original_boot: bytes, ntfs_bin_dir: Path, write_log: Path = None):
     boot = reader(0, 512)
     if classify_filesystem(boot, size) != "NTFS" or classify_filesystem(original_boot, size) != "NTFS":
         raise ValueError("NTFS 引导区校验失败")
@@ -161,6 +226,11 @@ def scan_ntfs(reader, size: int, device: str, original_boot: bytes, ntfs_bin_dir
         raise ValueError("NTFS 卷几何参数或卷标序列号已变化，已停止保存")
 
     validate_ntfs(device, ntfs_bin_dir)
+
+    if write_log is not None:
+        logged_ranges = parse_write_log(write_log, size)
+        if logged_ranges is not None:
+            return logged_ranges, 512
 
     bps = struct.unpack_from("<H", boot, 11)[0]
     cluster_size = bps * boot[13]

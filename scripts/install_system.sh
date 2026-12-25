@@ -13,6 +13,10 @@ TARGET_GID="$(id -g "$TARGET_USER")"
 TARGET_HOME="$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory | awk '{print $2}')"
 
 /bin/launchctl bootout system/com.edpusb.helper 2>/dev/null || true
+for _ in {1..20}; do
+  /bin/launchctl print system/com.edpusb.helper >/dev/null 2>&1 || break
+  sleep 0.2
+done
 
 rm -rf "$DST_APP"
 /usr/bin/ditto "$SRC_APP" "$DST_APP"
@@ -55,7 +59,11 @@ PLIST
 /usr/sbin/chown root:wheel "$PLIST"
 /bin/chmod 644 "$PLIST"
 
-/bin/launchctl bootstrap system "$PLIST"
+/bin/launchctl enable system/com.edpusb.helper 2>/dev/null || true
+/bin/launchctl bootstrap system "$PLIST" || {
+  sleep 1
+  /bin/launchctl bootstrap system "$PLIST"
+}
 /bin/launchctl kickstart -k system/com.edpusb.helper 2>/dev/null || true
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DST_APP" >/dev/null 2>&1 || true
 

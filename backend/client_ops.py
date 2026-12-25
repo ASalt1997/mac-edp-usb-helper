@@ -151,7 +151,7 @@ def _mount_session(session: dict, open_finder: bool = True) -> str:
 
 
 def _mount_ntfs_rw(session: dict, shadow: Path, open_finder: bool = True) -> str:
-    from fs_layout import validate_ntfs
+    from fs_layout import parse_write_log, validate_ntfs
 
     prep = _rpc({"action": "prepare_mount_dir", "identity": session["identity"]})
     if not prep.get("ok"):
@@ -162,6 +162,25 @@ def _mount_ntfs_rw(session: dict, shadow: Path, open_finder: bool = True) -> str
         if open_finder:
             subprocess.run(["/usr/bin/open", mount_path], check=False)
         return mount_path
+
+    wlog = USER_SESSIONS_DIR / f"{session['identity']}.wlog"
+    fresh_shadow = not shadow.exists()
+    use_wlog = False
+    if fresh_shadow:
+        try:
+            if wlog.exists():
+                wlog.unlink()
+        except OSError:
+            pass
+        use_wlog = True
+    elif wlog.exists():
+        if parse_write_log(wlog, session["size"]) is not None:
+            use_wlog = True
+        else:
+            try:
+                wlog.unlink()
+            except OSError:
+                pass
 
     img = next((i for i in _hdiutil_images() if i.get("image-path") == session["url"]), None)
     if img is None:
@@ -201,13 +220,24 @@ def _mount_ntfs_rw(session: dict, shadow: Path, open_finder: bool = True) -> str
         f"backend=fskit,local,windows_names,norecover,"
         f"uid={os.getuid()},gid={os.getgid()},umask=077,volname=安全交换区"
     )
-    r = subprocess.run([str(ntfs3g), "-o", opts, dev_entry, mount_path], capture_output=True, text=True, timeout=60)
+    env = dict(os.environ)
+    if use_wlog:
+        env["EDP_NTFS_WRITE_LOG"] = str(wlog)
+    else:
+        env.pop("EDP_NTFS_WRITE_LOG", None)
+    r = subprocess.run([str(ntfs3g), "-o", opts, dev_entry, mount_path], capture_output=True, text=True, timeout=60, env=env)
     deadline = time.monotonic() + 20
     if r.returncode == 0:
         while not mp.is_mount() and time.monotonic() < deadline:
             time.sleep(0.2)
     if r.returncode != 0 or not mp.is_mount():
         subprocess.run(["/usr/bin/hdiutil", "detach", dev_entry], capture_output=True, timeout=30)
+        if fresh_shadow:
+            try:
+                if wlog.exists():
+                    wlog.unlink()
+            except OSError:
+                pass
         detail = (r.stderr or r.stdout or "").strip()[-400:]
         raise RuntimeError(
             "NTFS_FUSE_NEEDED:NTFS 读写挂载未完成。请在「系统设置 → 通用 → 登录项与扩展 → macFUSE」中启用两个文件系统扩展后重试"
@@ -295,6 +325,145 @@ def cmd_close(req: dict):
     return _rpc({"action": "close_session", "identity": identity, "eject": eject_usb}, timeout=60.0)
 
 
+def cmd_repair_ntfs(req: dict):
+    from fs_layout import parse_write_log, run_ntfsfix_repair, validate_ntfs
+
+    USER_SESSIONS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    identity = req["identity"]
+    password = req.get("password", "")
+    open_after = bool(req.get("open_after", True))
+
+    # Close any existing open session (e.g., read-only mount) cleanly before repairing
+    cmd_close({"identity": identity, "eject": False})
+
+    res = _rpc({"action": "unlock", "identity": identity, "password": password, "readonly": False}, timeout=60.0)
+    if not res.get("ok"):
+        return res
+    session = res["session"]
+    if session.get("filesystem") != "NTFS":
+        _rpc({"action": "close_session", "identity": identity, "eject": False}, timeout=30.0)
+        return {"ok": False, "error": f"当前交换区文件系统为 {session.get('filesystem')}，无需执行 NTFS 标记修复。"}
+
+    url = session["url"]
+    repair_shadow = USER_SESSIONS_DIR / f"{identity}.repair.shadow"
+    repair_wlog = USER_SESSIONS_DIR / f"{identity}.repair.wlog"
+    dev_entry = None
+    committed = False
+    try:
+        _detach_stale_for_shadow(repair_shadow, url)
+        for p in (repair_shadow, repair_wlog):
+            if p.exists():
+                p.unlink()
+
+        _wait_http_ready(url)
+        r = subprocess.run(
+            [
+                "/usr/bin/hdiutil", "attach",
+                "-nomount", "-shadow", str(repair_shadow),
+                "-noautofsck", "-noverify", "-plist",
+                "-imagekey", "diskimage-class=CRawDiskImage",
+                "-insecurehttp", url,
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            raise RuntimeError("创建 NTFS 修复临时虚拟盘失败：" + r.stderr.decode(errors="replace").strip())
+        info = plistlib.loads(r.stdout)
+        devices = [e["dev-entry"] for e in info.get("system-entities", []) if e.get("dev-entry")]
+        if len(devices) != 1:
+            raise RuntimeError("NTFS 修复虚拟设备信息异常")
+        dev_entry = devices[0]
+        if repair_shadow.exists():
+            repair_shadow.chmod(0o600)
+
+        # 1. Dry-run fix inside local shadow ONLY (physical USB untouched)
+        run_ntfsfix_repair(dev_entry, NTFS_BIN_DIR, repair_wlog)
+        if parse_write_log(repair_wlog, session["size"]) is None:
+            raise RuntimeError("NTFS 修复写入日志异常，已停止操作，U 盘数据未被改动。")
+
+        # 2. Full MFT / $Bitmap / $BadClus consistency check WITHOUT --force
+        try:
+            validate_ntfs(dev_entry, NTFS_BIN_DIR)
+        except Exception as exc:
+            raise RuntimeError(
+                "本地试修后全盘一致性校验未通过，说明底层可能存在真实结构损坏，已放弃写回（U 盘未被改动）。"
+                "建议先用「只读模式」拷贝重要文件，再到 Windows 下运行 chkdsk /f 修复。\n"
+                f"详情：{exc}"
+            )
+
+        # 3. Atomic journaled write-back of ONLY changed sectors to verified USB drive
+        commit_res = _rpc({"action": "commit_repair", "identity": identity}, timeout=300.0)
+        if not commit_res.get("ok"):
+            raise RuntimeError(commit_res.get("error", "NTFS 修复写回失败"))
+        committed = True
+        dev_entry = None  # already detached by helper_daemon
+        changed = int((commit_res.get("result") or {}).get("changed", 0))
+
+        # 4. Post-write read-only verification directly against the physical USB drive
+        vr = subprocess.run(
+            [
+                "/usr/bin/hdiutil", "attach",
+                "-readonly", "-nomount", "-noautofsck", "-noverify", "-plist",
+                "-imagekey", "diskimage-class=CRawDiskImage",
+                "-insecurehttp", url,
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        if vr.returncode != 0:
+            raise RuntimeError("写回已完成，但复检连接失败：" + vr.stderr.decode(errors="replace").strip())
+        vinfo = plistlib.loads(vr.stdout)
+        vdevs = [e["dev-entry"] for e in vinfo.get("system-entities", []) if e.get("dev-entry")]
+        if len(vdevs) != 1:
+            raise RuntimeError("写回已完成，但复检设备信息异常")
+        vdev = vdevs[0]
+        try:
+            validate_ntfs(vdev, NTFS_BIN_DIR)
+        finally:
+            subprocess.run(["/usr/bin/hdiutil", "detach", vdev], capture_output=True, timeout=30)
+
+        # 5. Optionally mount immediately in read-write mode
+        if open_after:
+            try:
+                mp = _mount_session(session, open_finder=True)
+                return {
+                    "ok": True,
+                    "repaired": True,
+                    "mount_path": mp,
+                    "session": session,
+                    "result": {"changed": changed, "disk": session["disk"], "ejected": False},
+                }
+            except Exception as mount_exc:
+                _rpc({"action": "close_session", "identity": identity, "eject": False}, timeout=30.0)
+                return {
+                    "ok": True,
+                    "repaired": True,
+                    "mount_path": None,
+                    "error": str(mount_exc),
+                    "result": {"changed": changed, "disk": session["disk"], "ejected": False},
+                }
+
+        _rpc({"action": "close_session", "identity": identity, "eject": False}, timeout=30.0)
+        return {
+            "ok": True,
+            "repaired": True,
+            "mount_path": None,
+            "result": {"changed": changed, "disk": session["disk"], "ejected": False},
+        }
+    except Exception as exc:
+        if dev_entry:
+            subprocess.run(["/usr/bin/hdiutil", "detach", dev_entry], capture_output=True, timeout=30)
+        for p in (repair_shadow, repair_wlog):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        _rpc({"action": "close_session", "identity": identity, "eject": False}, timeout=30.0)
+        return {"ok": False, "repaired": committed, "error": str(exc)}
+
+
 def cmd_open_finder(req: dict):
     path = req.get("path", "")
     if path and Path(path).exists():
@@ -316,6 +485,8 @@ def main():
             out = cmd_save(req)
         elif cmd == "close":
             out = cmd_close(req)
+        elif cmd == "repair_ntfs":
+            out = cmd_repair_ntfs(req)
         elif cmd == "open_finder":
             out = cmd_open_finder(req)
         else:

@@ -91,6 +91,7 @@ struct ActionResponse: Codable {
     let error: String?
     let mount_path: String?
     let recovered: Bool?
+    let repaired: Bool?
     let result: SaveResult?
     let ejected: Bool?
 }
@@ -156,7 +157,7 @@ enum BackendClient {
             DispatchQueue.global(qos: .userInitiated).async {
                 let data = callRaw(payload)
                 let decoded = (try? JSONDecoder().decode(ActionResponse.self, from: data))
-                    ?? ActionResponse(ok: false, error: "解析操作结果失败", mount_path: nil, recovered: nil, result: nil, ejected: nil)
+                    ?? ActionResponse(ok: false, error: "解析操作结果失败", mount_path: nil, recovered: nil, repaired: nil, result: nil, ejected: nil)
                 cont.resume(returning: decoded)
             }
         }
@@ -183,9 +184,11 @@ final class AppViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var infoMessage: String?
     @Published var offerReadOnlyFallback: Bool = false
+    @Published var offerNtfsRepair: Bool = false
     @Published var offerFuseSettings: Bool = false
     @Published var diagnosticPayload: String?
     @Published var showDiscardConfirm: Bool = false
+    @Published var showNtfsRepairConfirm: Bool = false
 
     private var timer: Timer?
 
@@ -214,6 +217,7 @@ final class AppViewModel: ObservableObject {
     func refresh() {
         errorMessage = nil
         offerReadOnlyFallback = false
+        offerNtfsRepair = false
         offerFuseSettings = false
         diagnosticPayload = nil
         Task {
@@ -259,6 +263,7 @@ final class AppViewModel: ObservableObject {
         errorMessage = nil
         infoMessage = nil
         offerReadOnlyFallback = false
+        offerNtfsRepair = false
         offerFuseSettings = false
         diagnosticPayload = nil
 
@@ -287,6 +292,7 @@ final class AppViewModel: ObservableObject {
                 if rawErr.hasPrefix("NTFS_DIRTY:") {
                     errorMessage = String(rawErr.dropFirst("NTFS_DIRTY:".count))
                     offerReadOnlyFallback = true
+                    offerNtfsRepair = true
                 } else if rawErr.hasPrefix("NTFS_FUSE_NEEDED:") {
                     errorMessage = String(rawErr.dropFirst("NTFS_FUSE_NEEDED:".count))
                     offerReadOnlyFallback = true
@@ -303,6 +309,65 @@ final class AppViewModel: ObservableObject {
                 } else {
                     errorMessage = rawErr
                 }
+            }
+        }
+    }
+
+    func repairNtfs() {
+        guard let disk = selectedDisk else { return }
+        let pw = password
+        guard !pw.isEmpty else {
+            errorMessage = "请输入 U 盘交换区密码后再执行安全检测与修复。"
+            return
+        }
+        isBusy = true
+        busyText = "正在本地试修 NTFS 并进行全盘一致性校验，请勿拔出 U 盘..."
+        errorMessage = nil
+        infoMessage = nil
+        offerNtfsRepair = false
+        offerFuseSettings = false
+        diagnosticPayload = nil
+
+        Task {
+            let res = await BackendClient.action([
+                "cmd": "repair_ntfs",
+                "identity": disk.identity,
+                "password": pw,
+                "open_after": true,
+            ])
+            isBusy = false
+            busyText = ""
+            if res.ok {
+                let changed = res.result?.changed ?? 0
+                let sizeStr: String
+                if changed == 0 {
+                    sizeStr = "0 KB（无需写回）"
+                } else if Double(changed) / 1048576.0 >= 0.1 {
+                    sizeStr = String(format: "%.2f MB", Double(changed) / 1048576.0)
+                } else {
+                    sizeStr = "\(max(1, (changed + 1023) / 1024)) KB"
+                }
+                offerReadOnlyFallback = false
+                if let mp = res.mount_path, !mp.isEmpty {
+                    password = ""
+                    readOnlyMode = false
+                    infoMessage = "NTFS 交换区已安全修复并通过全盘复检（写回 \(sizeStr)），现已以读写模式打开（\(mp)）。"
+                } else {
+                    infoMessage = "NTFS 交换区已安全修复并通过全盘复检（写回 \(sizeStr)）。"
+                    if let rawErr = res.error, !rawErr.isEmpty {
+                        if rawErr.hasPrefix("NTFS_FUSE_NEEDED:") {
+                            errorMessage = String(rawErr.dropFirst("NTFS_FUSE_NEEDED:".count))
+                            offerFuseSettings = true
+                            offerReadOnlyFallback = true
+                        } else {
+                            errorMessage = rawErr
+                        }
+                    }
+                }
+                await refreshSilent()
+            } else {
+                errorMessage = res.error ?? "NTFS 检测与修复未完成，U 盘数据未被改动。"
+                offerReadOnlyFallback = true
             }
         }
     }
@@ -411,6 +476,10 @@ final class AppViewModel: ObservableObject {
             STATE='/Library/Application Support/EdpUsbApp'
             PLIST='/Library/LaunchDaemons/com.edpusb.helper.plist'
             /bin/launchctl bootout system/com.edpusb.helper 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                /bin/launchctl print system/com.edpusb.helper >/dev/null 2>&1 || break
+                sleep 0.2
+            done
             /usr/sbin/chown -R root:wheel "$APP"
             /bin/chmod -R go-w "$APP"
             /bin/chmod 755 "$APP/Contents/MacOS/EdpUsbApp" "$APP/Contents/Resources/ntfs-bin/"*
@@ -447,7 +516,8 @@ final class AppViewModel: ObservableObject {
             EOF
             /usr/sbin/chown root:wheel "$PLIST"
             /bin/chmod 644 "$PLIST"
-            /bin/launchctl bootstrap system "$PLIST"
+            /bin/launchctl enable system/com.edpusb.helper 2>/dev/null || true
+            /bin/launchctl bootstrap system "$PLIST" || { sleep 1; /bin/launchctl bootstrap system "$PLIST"; }
             /bin/launchctl kickstart -k system/com.edpusb.helper 2>/dev/null || true
             """
             let escaped = installScript
@@ -528,6 +598,18 @@ struct ContentView: View {
         } message: {
             Text("你在交换区中所做的新增、修改或删除将不会被写回 U 盘。如需保留修改，请点「保存并安全退出」。")
         }
+        .alert("确认检测并安全修复 NTFS 标记？", isPresented: $vm.showNtfsRepairConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("开始安全检测并修复") {
+                vm.repairNtfs()
+            }
+        } message: {
+            Text("应用会先在本地临时镜像层试跑 ntfsfix 清除脏标记，并对整盘文件表（MFT）和分配位图做全量一致性校验；若发现真实结构损坏会立即中止且绝不改写 U 盘，仅在 100% 通过校验后才会以断电保护日志写回变更扇区。")
+        }
+    }
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
     }
 
     private var headerView: some View {
@@ -536,8 +618,17 @@ struct ContentView: View {
                 .resizable()
                 .frame(width: 40, height: 40)
             VStack(alignment: .leading, spacing: 2) {
-                Text("打标U盘助手")
-                    .font(.system(size: 17, weight: .semibold))
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("打标U盘助手")
+                        .font(.system(size: 17, weight: .semibold))
+                    Text("v\(appVersion)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.14))
+                        .cornerRadius(4)
+                }
                 Text("支持加密交换区打开、读写与校验保存 · 仅访问外置 USB 设备")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
@@ -618,14 +709,31 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            if vm.offerReadOnlyFallback || vm.offerFuseSettings || vm.diagnosticPayload != nil {
+            if vm.offerNtfsRepair || vm.offerReadOnlyFallback || vm.offerFuseSettings || vm.diagnosticPayload != nil {
                 HStack(spacing: 10) {
-                    if vm.offerReadOnlyFallback {
-                        Button("改用只读模式立即打开") {
-                            vm.readOnlyMode = true
-                            vm.unlock(forceReadOnly: true)
+                    if vm.offerNtfsRepair {
+                        Button("检测并修复 NTFS") {
+                            vm.showNtfsRepairConfirm = true
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(vm.isBusy)
+                    }
+                    if vm.offerReadOnlyFallback {
+                        if vm.offerNtfsRepair {
+                            Button("改用只读模式立即打开") {
+                                vm.readOnlyMode = true
+                                vm.unlock(forceReadOnly: true)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(vm.isBusy)
+                        } else {
+                            Button("改用只读模式立即打开") {
+                                vm.readOnlyMode = true
+                                vm.unlock(forceReadOnly: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(vm.isBusy)
+                        }
                     }
                     if vm.offerFuseSettings {
                         Button("打开登录项与扩展设置") {
@@ -922,7 +1030,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "打标U盘助手"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
+        window.title = "打标U盘助手 v\(ver)"
         window.center()
         window.contentView = hosting
         window.makeKeyAndOrderFront(nil)

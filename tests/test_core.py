@@ -1,7 +1,10 @@
 """Unit tests for native crypto, EDP 0x206 metadata decoding, and disk safety guards."""
 import hashlib
+import os
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,6 +12,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
 from disk_safety import _is_safe_external_usb
+from fs_layout import (
+    WLOG_CLOSE,
+    WLOG_OPEN,
+    WLOG_SENTINEL,
+    parse_write_log,
+    run_ntfsfix_repair,
+    validate_ntfs,
+)
 from edp_format import (
     FACTORY_DEFAULT_DERIVED,
     aes128_decrypt,
@@ -161,6 +172,97 @@ class TestEdpUsbCore(unittest.TestCase):
         res_unk = detect_exchange_layout(lambda o, n: bytes(n), base, 200_000 * 512, key, rec)
         self.assertEqual(res_unk["filesystem"], "unknown")
         self.assertTrue(res_unk["diagnostics"]["raw_zero"])
+
+    def test_parse_write_log_validation(self):
+        size = 1024 * 1024
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ok.wlog"
+            recs = [
+                (WLOG_SENTINEL, WLOG_OPEN),
+                (1000, 100),      # aligns to [512, 1536)
+                (1536, 512),      # adjacent -> merges with [512, 1536) and (0, 512) -> [0, 2048)
+                (WLOG_SENTINEL, WLOG_CLOSE),
+                (WLOG_SENTINEL, WLOG_OPEN),
+                (65536, 4096),
+                (WLOG_SENTINEL, WLOG_CLOSE),
+            ]
+            p.write_bytes(b"".join(struct.pack("<QQ", a, b) for a, b in recs))
+            self.assertEqual(parse_write_log(p, size), [(0, 2048), (65536, 4096)])
+
+            # Unclosed log must be rejected
+            unclosed = Path(td) / "unclosed.wlog"
+            unclosed.write_bytes(
+                struct.pack("<QQ", WLOG_SENTINEL, WLOG_OPEN)
+                + struct.pack("<QQ", 4096, 512)
+            )
+            self.assertIsNone(parse_write_log(unclosed, size))
+
+            # Truncated log must be rejected
+            trunc = Path(td) / "trunc.wlog"
+            trunc.write_bytes(b"\x00" * 10)
+            self.assertIsNone(parse_write_log(trunc, size))
+
+            # Out-of-bounds offset must be rejected
+            oob = Path(td) / "oob.wlog"
+            oob.write_bytes(
+                struct.pack("<QQ", WLOG_SENTINEL, WLOG_OPEN)
+                + struct.pack("<QQ", size + 512, 512)
+                + struct.pack("<QQ", WLOG_SENTINEL, WLOG_CLOSE)
+            )
+            self.assertIsNone(parse_write_log(oob, size))
+
+            # Symlink must be rejected
+            sym = Path(td) / "sym.wlog"
+            os.symlink(p, sym)
+            self.assertIsNone(parse_write_log(sym, size))
+
+    def test_end_to_end_ntfs_dirty_repair_and_write_log_completeness(self):
+        ntfsprogs = ROOT / "vendor" / "ntfs-3g_ntfsprogs-2022.10.3" / "ntfsprogs"
+        mkntfs = ntfsprogs / "mkntfs"
+        if not (mkntfs.is_file() and (ntfsprogs / "ntfsfix").is_file() and (ntfsprogs / "ntfsresize").is_file()):
+            self.skipTest("vendor ntfsprogs not present")
+
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "test.ntfs"
+            reconstructed_img = Path(td) / "reconstructed.ntfs"
+            wlog = Path(td) / "repair.wlog"
+
+            # Create a 32 MiB real NTFS volume
+            with img.open("wb") as f:
+                f.truncate(32 * 1024 * 1024)
+            subprocess.run(
+                [str(mkntfs), "-F", "-f", "-s", "512", "-c", "4096", str(img)],
+                check=True,
+                capture_output=True,
+            )
+
+            # Mark it dirty (ntfsfix without -d sets VOLUME_IS_DIRTY)
+            subprocess.run([str(ntfsprogs / "ntfsfix"), str(img)], check=True, capture_output=True)
+
+            # validate_ntfs must reject with NTFS_DIRTY
+            with self.assertRaises(ValueError) as ctx:
+                validate_ntfs(str(img), ntfsprogs)
+            self.assertTrue(str(ctx.exception).startswith("NTFS_DIRTY:"))
+
+            before = img.read_bytes()
+
+            # Repair with ntfsfix -d + write-log
+            run_ntfsfix_repair(str(img), ntfsprogs, wlog)
+            ranges = parse_write_log(wlog, len(before))
+            self.assertIsNotNone(ranges)
+
+            after = img.read_bytes()
+            self.assertNotEqual(before, after)
+
+            # Apply ONLY the logged ranges to `before` and verify 0 bytes missed!
+            reconstructed = bytearray(before)
+            for off, length in ranges:
+                reconstructed[off : off + length] = after[off : off + length]
+            self.assertEqual(bytes(reconstructed), after)
+
+            # Reconstructed volume must pass full validate_ntfs cleanly
+            reconstructed_img.write_bytes(bytes(reconstructed))
+            validate_ntfs(str(reconstructed_img), ntfsprogs)
 
 
 if __name__ == "__main__":

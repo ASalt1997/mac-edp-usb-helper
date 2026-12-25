@@ -11,7 +11,7 @@ from pathlib import Path
 
 from disk_safety import assert_safe_usb_target, find_verified_usb_disk
 from edp_format import decrypt_volume_data, encrypt_volume_data
-from fs_layout import scan_exfat, scan_fat32, scan_ntfs, validate_exfat, validate_fat32
+from fs_layout import parse_write_log, scan_exfat, scan_fat32, scan_ntfs, validate_exfat, validate_fat32
 
 
 def _journal_paths(journal_dir: Path, identity: str):
@@ -169,6 +169,19 @@ def _find_attached_image(url: str):
     return None
 
 
+def _wait_wlog_closed(wlog_path: Path, size: int, timeout: float = 5.0):
+    if not wlog_path or not wlog_path.exists():
+        return None
+    deadline = time.monotonic() + timeout
+    while True:
+        parsed = parse_write_log(wlog_path, size)
+        if parsed is not None:
+            return parsed
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.1)
+
+
 def commit_session(
     exchange,
     session: dict,
@@ -176,11 +189,15 @@ def commit_session(
     journal_dir: Path,
     ntfs_bin_dir: Path,
     eject_usb: bool = True,
+    repair_only: bool = False,
+    write_log_path: Path = None,
 ) -> dict:
     identity = exchange.meta["identity"]
     shadow = shadow_path.resolve()
     if shadow.is_symlink():
         raise ValueError("临时修改文件路径异常")
+    if write_log_path is not None and write_log_path.is_symlink():
+        raise ValueError("临时写入日志路径异常")
 
     image = _find_attached_image(session["url"])
     if image is None:
@@ -195,7 +212,13 @@ def commit_session(
 
     # 1. Cleanly unmount filesystem mount point before scanning & diffing
     fs_type = session.get("filesystem", "exFAT")
-    if fs_type == "NTFS":
+    if repair_only:
+        if fs_type != "NTFS":
+            raise ValueError("仅支持对 NTFS 交换区执行标记修复。")
+        if write_log_path is None or parse_write_log(write_log_path, exchange.size) is None:
+            raise ValueError("NTFS 修复写入日志不完整，已中止写回以保护数据。")
+        subprocess.run(["/usr/sbin/diskutil", "unmountDisk", dev_entry], capture_output=True, timeout=30)
+    elif fs_type == "NTFS":
         ntfs_mount = Path(session.get("ntfs_mount", ""))
         expected_mount = Path("/Volumes") / f"安全交换区-{identity[:8]}"
         if ntfs_mount != expected_mount or ntfs_mount.is_symlink():
@@ -211,6 +234,8 @@ def commit_session(
                 time.sleep(0.2)
             if ntfs_mount.is_mount():
                 raise RuntimeError("交换区卸载超时，请先关闭正在使用交换区文件的应用后重试。")
+        if write_log_path is not None and write_log_path.exists():
+            _wait_wlog_closed(write_log_path, exchange.size, timeout=5.0)
         subprocess.run(["/usr/sbin/diskutil", "unmountDisk", dev_entry], capture_output=True, timeout=30)
     else:
         r = subprocess.run(["/usr/sbin/diskutil", "unmount", dev_entry], capture_output=True, text=True, timeout=30)
@@ -234,7 +259,7 @@ def commit_session(
     else:
         raise ValueError(f"暂不支持写回该文件系统：{fs_type}")
 
-    # 3. Scan live allocated areas and build encrypted before/after journal
+    # 3. Scan live allocated areas (or verified NTFS write-log) and build encrypted before/after journal
     journal_path, tx_path = _journal_paths(journal_dir, identity)
     expected = _expected_meta(exchange)
     if tx_path.exists() and json.loads(tx_path.read_text(encoding="utf-8")).get("phase") == "writing":
@@ -244,7 +269,14 @@ def commit_session(
     try:
         reader = lambda off, n: os.pread(src_fd, n, off)
         if fs_type == "NTFS":
-            ranges, heap_offset = scan_ntfs(reader, exchange.size, dev_entry, orig_boot, ntfs_bin_dir)
+            ranges, heap_offset = scan_ntfs(
+                reader,
+                exchange.size,
+                dev_entry,
+                orig_boot,
+                ntfs_bin_dir,
+                write_log=write_log_path,
+            )
         elif fs_type == "exFAT":
             ranges, heap_offset = scan_exfat(reader, exchange.size, orig_boot)
         elif fs_type == "FAT32":
@@ -314,14 +346,15 @@ def commit_session(
         if tmp_journal.exists():
             tmp_journal.unlink()
 
-    # 5. Clean up virtual disk, shadow file, mount dir, and optionally eject USB drive
+    # 5. Clean up virtual disk, shadow file, write-log, mount dir, and optionally eject USB drive
     subprocess.run(["/usr/bin/hdiutil", "detach", dev_entry], capture_output=True, timeout=30)
-    try:
-        if shadow.exists():
-            shadow.unlink()
-    except OSError:
-        pass
-    if fs_type == "NTFS":
+    for p in (shadow, write_log_path):
+        try:
+            if p is not None and p.exists():
+                p.unlink()
+        except OSError:
+            pass
+    if fs_type == "NTFS" and not repair_only:
         ntfs_mount = Path(session.get("ntfs_mount", ""))
         if ntfs_mount.exists() and not ntfs_mount.is_mount():
             try:

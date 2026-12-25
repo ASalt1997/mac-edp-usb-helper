@@ -84,14 +84,22 @@ class ActiveExchange:
         except OSError:
             pass
 
+    def reopen_fd(self):
+        with self.lock:
+            self._reconnect()
+
     def raw_read(self, offset: int, length: int) -> bytes:
         with self.lock:
+            if self.fd is None:
+                raise OSError("session closed")
             try:
                 data = os.pread(self.fd, length, offset)
                 if len(data) != length:
                     raise OSError("short read")
                 return data
             except OSError:
+                if self.fd is None:
+                    raise
                 self._reconnect()
                 data = os.pread(self.fd, length, offset)
                 if len(data) != length:
@@ -125,6 +133,7 @@ class ActiveExchange:
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(exchange.size))
                 self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
 
             def do_GET(self):
@@ -145,6 +154,7 @@ class ActiveExchange:
                     self.send_response(206)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Range", f"bytes {start}-{end}/{exchange.size}")
                     self.send_header("Content-Length", str(length))
                     self.end_headers()
@@ -199,12 +209,13 @@ class ActiveExchange:
             except Exception:
                 pass
             self.server = None
-        if self.fd is not None:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-            self.fd = None
+        with self.lock:
+            if self.fd is not None:
+                try:
+                    os.close(self.fd)
+                except OSError:
+                    pass
+                self.fd = None
 
 
 class DaemonState:
@@ -376,6 +387,7 @@ class DaemonState:
             session_dict = ex.to_dict()
 
         shadow_path = self.shadows_dir / f"{identity}.shadow"
+        wlog_path = self.shadows_dir / f"{identity}.wlog"
         result = commit_session(
             ex,
             session_dict,
@@ -383,10 +395,38 @@ class DaemonState:
             JOURNAL_DIR,
             NTFS_BIN_DIR,
             eject_usb=eject_usb,
+            write_log_path=wlog_path if wlog_path.exists() else None,
         )
         with self.lock:
             ex.shutdown()
             self.sessions.pop(identity, None)
+        return {"ok": True, "result": result}
+
+    def commit_repair(self, identity: str) -> dict:
+        with self.lock:
+            ex = self.sessions.get(identity)
+            if ex is None:
+                raise ValueError("没有找到对应的修复会话")
+            if ex.readonly or ex.filesystem != "NTFS":
+                raise ValueError("当前会话不支持 NTFS 标记修复")
+            session_dict = ex.to_dict()
+
+        repair_shadow = self.shadows_dir / f"{identity}.repair.shadow"
+        repair_wlog = self.shadows_dir / f"{identity}.repair.wlog"
+        result = commit_session(
+            ex,
+            session_dict,
+            repair_shadow,
+            JOURNAL_DIR,
+            NTFS_BIN_DIR,
+            eject_usb=False,
+            repair_only=True,
+            write_log_path=repair_wlog,
+        )
+        try:
+            ex.reopen_fd()
+        except Exception:
+            pass
         return {"ok": True, "result": result}
 
     def close_session(self, identity: str, eject_usb: bool = False) -> dict:
@@ -411,12 +451,18 @@ class DaemonState:
                 except OSError:
                     pass
 
-        shadow_path = self.shadows_dir / f"{identity}.shadow"
-        try:
-            if shadow_path.exists():
-                shadow_path.unlink()
-        except OSError:
-            pass
+        for fname in (
+            f"{identity}.shadow",
+            f"{identity}.wlog",
+            f"{identity}.repair.shadow",
+            f"{identity}.repair.wlog",
+        ):
+            p = self.shadows_dir / fname
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
 
         ejected = False
         if eject_usb and disk_id:
@@ -452,6 +498,8 @@ def _handle_client(conn: socket.socket, state: DaemonState):
                         resp = state.prepare_mount_dir(req["identity"])
                     elif action == "save_and_close":
                         resp = state.save_and_close(req["identity"], bool(req.get("eject", True)))
+                    elif action == "commit_repair":
+                        resp = state.commit_repair(req["identity"])
                     elif action == "close_session":
                         resp = state.close_session(req["identity"], bool(req.get("eject", False)))
                     else:
